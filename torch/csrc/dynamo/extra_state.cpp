@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -18,6 +19,10 @@
 #endif
 
 namespace {
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+std::atomic<uint64_t> next_precompile_serial{0};
+#endif
+
 // Short-term fix for: https://github.com/pytorch/pytorch/issues/166926
 #ifdef Py_GIL_DISABLED
 // Off by default on free-threaded builds: reordering on every hit contends on
@@ -219,7 +224,8 @@ void report_guard_error(
 bool commit_hit(
     PyCodeObject* code,
     const CacheCandidate& candidate,
-    CacheLookupResult* result) {
+    CacheLookupResult* result,
+    [[maybe_unused]] bool guard_manager_ran) {
   CodeLock lock(code);
   result->code = py::none();
   ExtraState* extra_state = get_extra_state(code);
@@ -236,7 +242,40 @@ bool commit_hit(
   }
   result->code = entry->code;
   result->trace_annotation = entry->trace_annotation;
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  if (result->receipt != nullptr) {
+    if (entry->guard_manager.is(candidate.guard_manager) &&
+        entry->root_mgr == candidate.root_mgr &&
+        entry->code.is(candidate.code)) {
+      *result->receipt = DynamoEvalReceipt{
+          DYNAMO_EVAL_CACHED,
+          entry->serial,
+          candidate.isolate_recompiles_id,
+          reinterpret_cast<uintptr_t>(candidate.guard_manager.ptr()),
+          guard_manager_ran};
+    } else {
+      result->receipt = nullptr;
+    }
+  }
+#endif
   return true;
+}
+
+void set_precompile_hit(
+    CacheLookupResult* result,
+    const PrecompileCandidate& entry,
+    [[maybe_unused]] bool guard_manager_ran) {
+  result->code = entry.code;
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  if (result->receipt != nullptr) {
+    *result->receipt = DynamoEvalReceipt{
+        DYNAMO_EVAL_PRECOMPILED,
+        entry.serial,
+        -1,
+        reinterpret_cast<uintptr_t>(entry.guard_manager.ptr()),
+        guard_manager_ran};
+  }
+#endif
 }
 
 // The code object whose cache holds guard_manager, from the weak reference
@@ -394,8 +433,14 @@ CacheSnapshot snapshot_cache(
     return snapshot;
   }
   for (const PrecompileEntry& entry : extra_state->precompile_entries) {
-    snapshot.precompile_entries.push_back(
-        PrecompileCandidate{entry.guard_manager, entry.code, entry.root_mgr});
+    snapshot.precompile_entries.push_back(PrecompileCandidate{
+        entry.guard_manager,
+        entry.code,
+        entry.root_mgr,
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+        entry.serial,
+#endif
+    });
   }
   for_each_bucket(
       extra_state,
@@ -438,7 +483,7 @@ bool try_lookup_without_guard_eval(
     // may pass.
     const auto& entry = snapshot.precompile_entries.front();
     if (torch::dynamo::root_guard_manager_has_no_guards(entry.root_mgr)) {
-      result->code = entry.code;
+      set_precompile_hit(result, entry, /*guard_manager_ran=*/false);
       return true;
     }
     return false;
@@ -454,7 +499,7 @@ bool try_lookup_without_guard_eval(
     if (!candidate_has_no_guards(candidate, is_skip_guard_eval_unsafe)) {
       return false;
     }
-    if (commit_hit(code, candidate, result)) {
+    if (commit_hit(code, candidate, result, /*guard_manager_ran=*/false)) {
       return true;
     }
   }
@@ -472,7 +517,7 @@ void lookup(
     CacheLookupResult* result) {
   for (const auto& entry : snapshot.precompile_entries) {
     if (torch::dynamo::run_root_guard_manager(entry.root_mgr, f_locals)) {
-      result->code = entry.code;
+      set_precompile_hit(result, entry, /*guard_manager_ran=*/true);
       return;
     }
   }
@@ -491,7 +536,8 @@ void lookup(
       result->code = py::object();
       return;
     }
-    if (valid && commit_hit(code, candidate, result)) {
+    if (valid &&
+        commit_hit(code, candidate, result, /*guard_manager_ran=*/true)) {
       return;
     }
   }
@@ -532,7 +578,8 @@ CacheLookupResult record_compile_result(
     bool apply_to_code,
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
-    PyObject* backend) {
+    PyObject* backend,
+    [[maybe_unused]] DynamoEvalReceipt* receipt) {
   CacheLookupResult result{py::none(), ""};
   // Built outside the critical section, since reading guarded_code and
   // setting attributes run Python, then spliced in, which does not.
@@ -559,6 +606,17 @@ CacheLookupResult record_compile_result(
     new_iter->_owner_loc = new_iter;
     new_iter->_isolate_recompiles_id = id;
     extra_state->total_cache_entry_count++;
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+    if (receipt != nullptr) {
+      *receipt = DynamoEvalReceipt{
+          DYNAMO_EVAL_COMPILED,
+          new_iter->serial,
+          id,
+          reinterpret_cast<uintptr_t>(new_iter->guard_manager.ptr()),
+          false};
+      result.receipt = receipt;
+    }
+#endif
   }
   return result;
 }
@@ -647,6 +705,9 @@ PrecompileEntry::PrecompileEntry(py::object gm, py::object c)
       PyCode_Check(code.ptr()), "Expecting CodeType from PrecompileEntry.");
   root_mgr =
       torch::dynamo::convert_to_root_guard_manager(guard_manager.attr("root"));
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  serial = next_precompile_serial.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 
 void _reset_precompile_entries(const py::handle& code_obj) {

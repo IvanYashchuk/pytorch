@@ -337,6 +337,25 @@ struct CRecursionLimitRAII {
 
 #endif
 
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+namespace {
+thread_local PyThreadState* native_eval_receipt_thread = nullptr;
+thread_local uint64_t native_eval_receipt_thread_id = 0;
+} // namespace
+
+bool dynamo_native_eval_receipt_requested(PyThreadState* tstate) {
+  return native_eval_receipt_thread == tstate &&
+      native_eval_receipt_thread_id == PyThreadState_GetID(tstate);
+}
+
+bool dynamo_set_native_eval_receipt(PyThreadState* tstate, bool enabled) {
+  bool previous = dynamo_native_eval_receipt_requested(tstate);
+  native_eval_receipt_thread = enabled ? tstate : nullptr;
+  native_eval_receipt_thread_id = enabled ? PyThreadState_GetID(tstate) : 0;
+  return previous;
+}
+#endif
+
 // Looks the frame up in its code object's cache.  Out of line so that the
 // snapshot, and the references it holds, are gone before the frame runs.
 // Returns whether the region or the default bucket had any entries.
@@ -353,6 +372,11 @@ static C10_NOINLINE bool lookup_cache(
     CacheLookupResult* cache_hit) {
   PyCodeObject* code = F_CODE(frame);
   bool is_skip_guard_eval_unsafe = get_skip_guard_eval_unsafe();
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  if (is_skip_guard_eval_unsafe) {
+    cache_hit->receipt = nullptr;
+  }
+#endif
   CacheSnapshot snapshot = snapshot_cache(
       code, isolate_recompiles_id, backend, is_skip_guard_eval_unsafe);
   if (!try_lookup_without_guard_eval(
@@ -432,6 +456,7 @@ PyObject* dynamo__custom_eval_frame(
   // Owns the code eval_custom runs and its annotation, since a concurrent
   // torch._dynamo.reset() can free the cache entry they came from.
   CacheLookupResult cache_hit;
+  DynamoEvalReceipt* receipt = nullptr;
   PyObject* eval_result = nullptr; // strong reference
 
   // exit functions
@@ -504,7 +529,8 @@ PyObject* dynamo__custom_eval_frame(
         frame,
         cached_code,
         cache_hit.trace_annotation.c_str(),
-        throw_flag);
+        throw_flag,
+        receipt);
     if (!callback.is(recursive_callback)) {
       eval_frame_callback_set(callback.ptr());
     }
@@ -562,8 +588,17 @@ PyObject* dynamo__custom_eval_frame(
   DEBUG_CHECK(PyDict_CheckExact(frame->f_builtins));
 
   std::unique_ptr<FrameLocalsMapping> locals;
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  DynamoEvalReceipt selection;
+  if (dynamo_native_eval_receipt_requested(tstate)) {
+    cache_hit.receipt = &selection;
+  }
+#endif
   bool has_relevant_entries =
       lookup_cache(frame, isolate_recompiles_id, backend, locals, &cache_hit);
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  receipt = cache_hit.receipt;
+#endif
 
   // A callback of Py_False indicates "run only" mode, the cache is checked,
   // but we never compile.
@@ -686,7 +721,8 @@ PyObject* dynamo__custom_eval_frame(
       apply_to_code,
       new_strategy,
       guarded_code,
-      backend);
+      backend,
+      receipt);
   if (!cache_hit.code.is_none()) {
     DEBUG_TRACE("create cache %s", get_frame_name(frame));
     // Re-enable custom behavior

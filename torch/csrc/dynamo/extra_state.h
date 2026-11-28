@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Python.h>
+#include <stdint.h>
 
 #include <torch/csrc/dynamo/framelocals_mapping.h>
 
@@ -43,6 +44,27 @@ extern PyObject* guard_error_hook;
 typedef PyObject FrameState;
 typedef struct CacheEntry CacheEntry;
 
+typedef struct DynamoEvalReceipt DynamoEvalReceipt;
+
+#if PY_VERSION_HEX == 0x030f02f0 && defined(__linux__) && defined(__x86_64__) && \
+    !defined(Py_GIL_DISABLED) && !defined(Py_DEBUG)
+#define THP_DYNAMO_NATIVE_EVAL_RECEIPT
+
+enum DynamoEvalOrigin {
+  DYNAMO_EVAL_COMPILED = 1,
+  DYNAMO_EVAL_CACHED,
+  DYNAMO_EVAL_PRECOMPILED,
+};
+
+struct DynamoEvalReceipt {
+  enum DynamoEvalOrigin origin;
+  uint64_t serial;
+  int64_t bucket;
+  uintptr_t guard_manager_id;
+  bool guard_manager_ran;
+};
+#endif
+
 // ExtraState encapsulates CacheEntry and FrameState. ExtraState is the highest
 // level of abstraction of what is stored on the extra code object. Previously,
 // we saved different parts on different extra indexes.  We prefer this way
@@ -59,6 +81,9 @@ typedef struct VISIBILITY_HIDDEN PrecompileEntry {
   py::object guard_manager;
   py::object code;
   void* root_mgr;
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  uint64_t serial;
+#endif
 
   PrecompileEntry(py::object gm, py::object c);
 } PrecompileEntry;
@@ -160,6 +185,9 @@ struct PrecompileCandidate {
   py::object guard_manager;
   py::object code;
   void* root_mgr{nullptr};
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  uint64_t serial;
+#endif
 };
 
 struct CacheSnapshot {
@@ -177,6 +205,9 @@ struct CacheSnapshot {
 struct CacheLookupResult {
   py::object code;
   std::string trace_annotation;
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  DynamoEvalReceipt* receipt{nullptr};
+#endif
 };
 
 // What the Dynamo callback is handed.  cache_entry is None or an owned copy of
@@ -241,7 +272,8 @@ CacheLookupResult record_compile_result(
     bool apply_to_code,
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
-    PyObject* backend);
+    PyObject* backend,
+    DynamoEvalReceipt* receipt = nullptr);
 
 // These return copies that hold their own references, so they stay valid after
 // torch._dynamo.reset() frees the cached entries.  Copies of the same entry

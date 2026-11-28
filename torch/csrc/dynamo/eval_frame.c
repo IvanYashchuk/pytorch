@@ -336,11 +336,93 @@ static void dup_obj(PyObject** dst, PyObject* src) {
 }
 #endif
 
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+typedef struct {
+  const DynamoEvalReceipt* selection;
+  PyThreadState* tstate;
+  THP_EVAL_API_FRAME_OBJECT* shadow;
+  PyFunctionObject* synthetic_func;
+  uintptr_t source_code_id;
+  uintptr_t guarded_code_id;
+} ActiveEvalReceipt;
+
+static _Thread_local const ActiveEvalReceipt* active_eval_receipt;
+
+static THP_EVAL_API_FRAME_OBJECT* native_receipt_caller(
+    THP_EVAL_API_FRAME_OBJECT* frame) {
+  THP_EVAL_API_FRAME_OBJECT* caller = frame->previous;
+  // CPython 3.15.2 inserts one entry frame when a call enters the evaluator
+  // through C. Accept just that trampoline between the exact Python callers.
+  if (caller != NULL && caller->owner == FRAME_OWNED_BY_INTERPRETER &&
+      PyStackRef_IsNone(caller->f_executable) && caller->return_offset == 0 &&
+      caller->instr_ptr == _Py_INTERPRETER_TRAMPOLINE_INSTRUCTIONS_PTR + 1) {
+    caller = caller->previous;
+  }
+  return caller;
+}
+
+static PyObject* set_native_eval_receipt_py(
+    PyObject* module,
+    PyObject* enabled) {
+  if (!PyBool_Check(enabled)) {
+    PyErr_SetString(PyExc_TypeError, "expected a bool");
+    return NULL;
+  }
+  PyThreadState* tstate = PyThreadState_Get();
+  if (PyThreadState_GetInterpreter(tstate) != PyInterpreterState_Main()) {
+    PyErr_SetString(
+        PyExc_RuntimeError, "native eval receipt requires the main interpreter");
+    return NULL;
+  }
+  return PyBool_FromLong(
+      dynamo_set_native_eval_receipt(tstate, Py_IsTrue(enabled)));
+}
+
+static PyObject* get_native_eval_receipt_py(
+    PyObject* module,
+    PyObject* noargs) {
+  PyThreadState* tstate = PyThreadState_Get();
+  const ActiveEvalReceipt* active = active_eval_receipt;
+  if (active == NULL || active->tstate != tstate ||
+      !dynamo_native_eval_receipt_requested(tstate) ||
+      get_skip_guard_eval_unsafe() || tstate->tracing != 0) {
+    Py_RETURN_NONE;
+  }
+  THP_EVAL_API_FRAME_OBJECT* shadow = tstate->current_frame;
+  // The backend queries directly through its disabled thunk. An unexpected
+  // frame chain supplies no evidence for the caller's separate site check.
+  for (int depth = 0; depth < 2; depth++) {
+    if (shadow == NULL || shadow->owner != FRAME_OWNED_BY_THREAD ||
+        _PyFrame_IsIncomplete(shadow)) {
+      Py_RETURN_NONE;
+    }
+    shadow = native_receipt_caller(shadow);
+  }
+  if (shadow != active->shadow || shadow->owner != FRAME_OWNED_BY_THREAD ||
+      PyStackRef_IsNull(shadow->f_funcobj) ||
+      _PyFrame_IsIncomplete(shadow) ||
+      FUNC(shadow) != active->synthetic_func) {
+    Py_RETURN_NONE;
+  }
+  const DynamoEvalReceipt* selection = active->selection;
+  return Py_BuildValue(
+      "(iKOLKKK)",
+      (int)selection->origin,
+      (unsigned long long)selection->serial,
+      selection->guard_manager_ran ? Py_True : Py_False,
+      (long long)selection->bucket,
+      (unsigned long long)active->source_code_id,
+      (unsigned long long)active->guarded_code_id,
+      (unsigned long long)selection->guard_manager_id);
+}
+#endif
+
 static PyObject* dynamo_eval_custom_code_impl(
     PyThreadState* tstate,
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
-    int throw_flag) {
+    int throw_flag,
+    const DynamoEvalReceipt* receipt) {
   DEBUG_NULL_CHECK(tstate);
   DEBUG_NULL_CHECK(frame);
   DEBUG_NULL_CHECK(code);
@@ -494,7 +576,34 @@ static PyObject* dynamo_eval_custom_code_impl(
   // calling eval_frame_default (i.e. here) and comment out the
   // clear_old_frame_if_python_312_plus call on the original frame.
 
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  const ActiveEvalReceipt* previous = active_eval_receipt;
+  const bool scope_receipt = receipt != NULL || previous != NULL;
+  ActiveEvalReceipt active;
+  if (scope_receipt) {
+    active_eval_receipt = NULL;
+    const int suspended_flags = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR;
+    if (receipt != NULL && !throw_flag &&
+        dynamo_native_eval_receipt_requested(tstate) &&
+        !get_skip_guard_eval_unsafe() &&
+        !((F_CODE(frame)->co_flags | code->co_flags) & suspended_flags)) {
+      active = (ActiveEvalReceipt){
+          receipt,
+          tstate,
+          shadow,
+          func,
+          (uintptr_t)F_CODE(frame),
+          (uintptr_t)code};
+      active_eval_receipt = &active;
+    }
+  }
+#endif
   PyObject* result = dynamo_eval_frame_default(tstate, shadow, throw_flag);
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+  if (scope_receipt) {
+    active_eval_receipt = previous;
+  }
+#endif
 
 #if IS_PYTHON_3_12_PLUS
 
@@ -520,11 +629,12 @@ PyObject* dynamo_eval_custom_code(
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
     const char* trace_annotation,
-    int throw_flag) {
+    int throw_flag,
+    const DynamoEvalReceipt* receipt) {
   _PytorchRecordFunctionState* rf =
       _pytorch_record_function_enter(trace_annotation);
   PyObject* result =
-      dynamo_eval_custom_code_impl(tstate, frame, code, throw_flag);
+      dynamo_eval_custom_code_impl(tstate, frame, code, throw_flag, receipt);
   _pytorch_record_function_exit(rf);
   return result;
 }
@@ -558,7 +668,8 @@ PyObject* dynamo_eval_custom_code(
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
     const char* trace_annotation,
-    int throw_flag) {
+    int throw_flag,
+    const DynamoEvalReceipt* receipt) {
   return NULL;
 }
 THPPyInterpreterFrame* THPPyInterpreterFrame_New(
@@ -816,6 +927,10 @@ static PyObject* set_fullgraph_error_on_nested_compile_py(
 }
 
 static PyMethodDef _methods[] = {
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+    {"_set_native_eval_receipt_enabled", set_native_eval_receipt_py, METH_O, NULL},
+    {"_get_native_eval_receipt", get_native_eval_receipt_py, METH_NOARGS, NULL},
+#endif
     {"set_eval_frame", set_eval_frame_py, METH_O, NULL},
     {"set_skip_guard_eval_unsafe", set_skip_guard_eval_unsafe, METH_O, NULL},
     {"get_eval_frame_callback", get_eval_frame_callback_py, METH_NOARGS, NULL},

@@ -47,6 +47,11 @@ PyObject* dynamo_set_eval_frame(PyObject* callback, PyObject* module);
 
 int64_t get_current_isolate_recompiles_id(void);
 
+#ifdef THP_DYNAMO_NATIVE_EVAL_RECEIPT
+bool dynamo_native_eval_receipt_requested(PyThreadState* tstate);
+bool dynamo_set_native_eval_receipt(PyThreadState* tstate, bool enabled);
+#endif
+
 const char* get_frame_name(THP_EVAL_API_FRAME_OBJECT* frame);
 
 PyObject* dynamo_eval_frame_default(
@@ -59,7 +64,8 @@ PyObject* dynamo_eval_custom_code(
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
     const char* trace_annotation,
-    int throw_flag);
+    int throw_flag,
+    const DynamoEvalReceipt* receipt);
 
 #ifdef __cplusplus
 
