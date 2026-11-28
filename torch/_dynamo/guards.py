@@ -130,6 +130,7 @@ from torch._library.opaque_object import get_opaque_obj_info, is_opaque_constant
 from torch._logging import structured
 from torch._subclasses.fake_tensor import (
     _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS,
+    _has_cpu_collective_work_history,
     FakeTensor,
     is_fake_tensor,
     maybe_get_fake_constant,
@@ -1001,6 +1002,19 @@ def uninteresting_files() -> set[str]:
 _CLOSURE_VARS: dict[str, object] | None = None
 
 
+class _CollectiveScalarGuardMiss(RuntimeError):
+    pass
+
+
+def _guarded_scalar_item(tensor: torch.Tensor) -> Any:
+    # A guard built on a ready scalar can run before a later input is faked.
+    if _has_cpu_collective_work_history(tensor):
+        raise _CollectiveScalarGuardMiss(
+            "cannot read a guard value from registered CPU collective scalar storage"
+        )
+    return tensor.item()
+
+
 def _get_closure_vars() -> dict[str, object]:
     global _CLOSURE_VARS
     if _CLOSURE_VARS is None:
@@ -1025,6 +1039,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___get_current_stream": get_current_stream,
             "___cow_tensor_matches": _cow_tensor_matches,
             "___has_no_tangent": _has_no_tangent,
+            "___guarded_scalar_item": _guarded_scalar_item,
             "__math_isnan": math.isnan,
             "__numpy_isnan": None if np is None else np.isnan,
             "inf": float("inf"),
@@ -2350,7 +2365,7 @@ class GuardBuilder(GuardBuilderBase):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
             out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x.item(),
+                python_lambda=_guarded_scalar_item,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
@@ -4093,6 +4108,11 @@ class GuardBuilder(GuardBuilderBase):
             else:
                 equalities_inputs = None
 
+            def shape_source_ref(source: Source) -> str:
+                if isinstance(source, CallMethodItemSource):
+                    return f"___guarded_scalar_item({self.source_ref(source.base)})"
+                return self.source_ref(source)
+
             def _get_code_parts(langs: tuple[str, ...]) -> list[_ShapeGuardsHelper]:
                 # pyrefly: ignore [missing-attribute]
                 return output_graph.shape_env.produce_guards_verbose(
@@ -4100,7 +4120,7 @@ class GuardBuilder(GuardBuilderBase):
                     [a.source for a in fs],
                     input_contexts=input_contexts,  # type: ignore[arg-type]
                     equalities_inputs=equalities_inputs,
-                    source_ref=self.source_ref,
+                    source_ref=shape_source_ref,
                     # Export keeps static.
                     # pyrefly: ignore [missing-attribute]
                     ignore_static=(not output_graph.export),
@@ -7208,6 +7228,8 @@ def get_guard_fail_reason_helper(
             with report_compile_source_on_error():
                 try:
                     fail_reason = eval(part, global_scope, scope)
+                except _CollectiveScalarGuardMiss as exc:
+                    fail_reason = str(exc)
                 except Exception:
                     if is_recompiles_verbose_enabled():
                         continue

@@ -314,6 +314,99 @@ class TimeoutTest(test_c10d_common.AbstractTimeoutTest, TestCase):
         self._test_default_store_timeout("gloo")
 
 
+class GlooCollectiveScalarTest(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 2
+
+    def setUp(self):
+        super().setUp()
+        self._spawn_processes()
+
+    @requires_gloo()
+    def test_pending_collective_scalar(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_item_memo
+
+        timeout = timedelta(seconds=30)
+        store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            "gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+            timeout=timeout,
+        )
+        group = dist.distributed_c10d._get_default_group()
+        ops = torch.ops._c10d_functional
+        work_count = torch._C._distributed_c10d._get_work_registry_size
+
+        def branch(value):
+            waited = ops.wait_tensor(value)
+            return waited + (100 if value.item() == 8 else 200)
+
+        def check_scalar(cpp):
+            release = f"release_{cpp}"
+            if self.rank == 1:
+                store.wait([release], timeout)
+            buffer = ops.all_reduce_(
+                torch.tensor([8 + self.rank]), "sum", group.group_name
+            )
+            # The registered vector and the scalar view share storage.
+            live = buffer.view(())
+            if self.rank == 1:
+                self.assertEqual(ops.wait_tensor(live).item(), 17)
+                return
+
+            held = False
+
+            def backend(graph, inputs):
+                def run(*args):
+                    if held:
+                        # A stale cache hit must finish so the test can fail.
+                        store.set(release, "1")
+                    return graph.forward(*args)
+
+                return run
+
+            try:
+                torch._dynamo.reset()
+                with (
+                    torch._dynamo.config.patch(
+                        capture_scalar_outputs=True,
+                        enable_compiler_collectives=False,
+                        use_cpp_fake_tensor=cpp,
+                        enable_cpp_symbolic_shape_guards=cpp,
+                    ),
+                    torch.compiler.config.patch(compile_on_one_rank=False),
+                ):
+                    compiled = torch.compile(
+                        branch, fullgraph=True, dynamic=False, backend=backend
+                    )
+                    ready = torch.tensor([8]).view(())
+                    self.assertEqual(compiled(ready).item(), 108)
+                    self.assertEqual(work_count(), 1)
+                    with torch.compiler.set_stance("fail_on_recompile"):
+                        self.assertEqual(compiled(ready).item(), 108)
+                        held = True
+                        with self.assertRaisesRegex(RuntimeError, "Detected recompile"):
+                            compiled(live)
+                    self.assertFalse(store.check([release]))
+                    mode = FakeTensorMode()
+                    self.assertEqual(maybe_get_item_memo(mode.from_tensor(ready)), 8)
+                    self.assertIsNone(maybe_get_item_memo(mode.from_tensor(live)))
+            finally:
+                store.set(release, "1")
+                waited = ops.wait_tensor(live)
+            self.assertEqual(waited.item(), 17)
+            self.assertEqual(work_count(), 0)
+
+        try:
+            check_scalar(False)
+            check_scalar(True)
+        finally:
+            dist.destroy_process_group()
+
+
 class ProcessGroupGlooTest(MultiProcessTestCase):
     lazy_init = False
 
