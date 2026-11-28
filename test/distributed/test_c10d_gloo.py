@@ -323,10 +323,7 @@ class GlooCollectiveScalarTest(MultiProcessTestCase):
         super().setUp()
         self._spawn_processes()
 
-    @requires_gloo()
-    def test_pending_collective_scalar(self):
-        from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_item_memo
-
+    def _scalar_group(self):
         timeout = timedelta(seconds=30)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -337,6 +334,13 @@ class GlooCollectiveScalarTest(MultiProcessTestCase):
             timeout=timeout,
         )
         group = dist.distributed_c10d._get_default_group()
+        return store, group, timeout
+
+    @requires_gloo()
+    def test_pending_collective_scalar(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_item_memo
+
+        store, group, timeout = self._scalar_group()
         ops = torch.ops._c10d_functional
         work_count = torch._C._distributed_c10d._get_work_registry_size
 
@@ -405,6 +409,143 @@ class GlooCollectiveScalarTest(MultiProcessTestCase):
             check_scalar(True)
         finally:
             dist.destroy_process_group()
+
+    @requires_gloo()
+    def test_pending_collective_scalar_partial(self):
+        from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+
+        store, group, timeout = self._scalar_group()
+        ops = torch.ops._c10d_functional
+        work_count = torch._C._distributed_c10d._get_work_registry_size
+        buffer = None
+        pending_storage = None
+        held = False
+        failures = []
+        runtime_waits = []
+
+        def submit():
+            return ops.all_reduce_(
+                torch.tensor([8 + self.rank]), "sum", group.group_name
+            )
+
+        def branch(value):
+            waited = ops.wait_tensor(value)
+            return waited + (100 if value.item() == 8 else 200)
+
+        def guard_fail_fn(failure):
+            if failure.orig_code is branch.__code__:
+                failures.append(
+                    (failure.reason, work_count(), store.check(["release"]))
+                )
+
+        def backend(graph, inputs):
+            failures_at_compile = len(failures)
+            wait_nodes = [
+                node
+                for node in graph.graph.nodes
+                if node.op == "call_function"
+                and node.target in (ops.wait_tensor, ops.wait_tensor.default)
+            ]
+
+            def run(*args):
+                if not held or not wait_nodes:
+                    return graph.forward(*args)
+                (wait,) = wait_nodes
+                (operand,) = wait.args
+                placeholders = [
+                    node for node in graph.graph.nodes if node.op == "placeholder"
+                ]
+                self.assertEqual(
+                    args[placeholders.index(operand)].untyped_storage()._cdata,
+                    pending_storage,
+                )
+                self.assertFalse(store.check(["release"]))
+                self.assertEqual(work_count(), 1)
+                # Release a stale cache hit too, so stock fails on its result.
+                store.set("release", "wait")
+                result = graph.forward(*args)
+                self.assertEqual(work_count(), 0)
+                runtime_waits.append(failures_at_compile)
+                return result
+
+            return run
+
+        try:
+            if self.rank == 1:
+                store.set("parked", "1")
+                store.wait(["release"], timeout)
+                release = store.get("release")
+                self.assertIn(release, (b"wait", b"drain", b"abort"))
+                if release != b"abort":
+                    sequence = group._get_sequence_number_for_group()
+                    peer = submit()
+                    self.assertEqual(work_count(), 1)
+                    self.assertEqual(ops.wait_tensor(peer).item(), 17)
+                    self.assertEqual(work_count(), 0)
+                    self.assertEqual(
+                        group._get_sequence_number_for_group(), sequence + 1
+                    )
+                return
+            with (
+                torch._dynamo.config.patch(
+                    capture_scalar_outputs=True,
+                    enable_compiler_collectives=False,
+                    use_cpp_fake_tensor=True,
+                    enable_cpp_symbolic_shape_guards=True,
+                ),
+                torch.compiler.config.patch(compile_on_one_rank=False),
+            ):
+                compiled = torch._dynamo.optimize(
+                    backend, guard_fail_fn=guard_fail_fn, dynamic=False
+                )(branch)
+                self.assertEqual(compiled(torch.tensor([8]).view(())).item(), 108)
+                (entry,) = _debug_get_cache_entry_list(branch)
+                managers = [entry.guard_manager.root]
+                for manager in managers:
+                    managers.extend(manager.get_child_managers())
+                item_sources = (
+                    "___guarded_scalar_item(L['value'])",
+                    "L['value'].item()",
+                )
+                self.assertTrue(
+                    any(
+                        type(leaf).__name__ == "SYMBOLIC_SHAPE_GUARD"
+                        and any(
+                            source in part
+                            for part in leaf.verbose_code_parts()
+                            for source in item_sources
+                        )
+                        for manager in managers
+                        for leaf in manager.get_leaf_guards()
+                    ),
+                    "Expected an installed C++ symbolic guard on the scalar input",
+                )
+                store.wait(["parked"], timeout)
+                sequence = group._get_sequence_number_for_group()
+                buffer = submit()
+                live = buffer.view(())
+                pending_storage = buffer.untyped_storage()._cdata
+                self.assertEqual(work_count(), 1)
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    self.assertEqual(compiled(torch.tensor([8]).view(())).item(), 108)
+                self.assertFalse(store.check(["release"]))
+                held = True
+                self.assertEqual(compiled(live).item(), 217)
+                self.assertEqual(runtime_waits, [1])
+                (failure,) = failures
+                self.assertIn("registered CPU collective scalar storage", failure[0])
+                self.assertEqual(failure[1:], (1, False))
+                self.assertEqual(live.item(), 17)
+                self.assertEqual(group._get_sequence_number_for_group(), sequence + 1)
+        finally:
+            try:
+                if self.rank == 0:
+                    if not store.check(["release"]):
+                        store.set("release", "abort" if buffer is None else "drain")
+                    if buffer is not None and work_count():
+                        ops.wait_tensor(buffer)
+            finally:
+                dist.destroy_process_group()
 
 
 class ProcessGroupGlooTest(MultiProcessTestCase):
