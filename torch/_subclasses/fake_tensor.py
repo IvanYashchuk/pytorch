@@ -1240,6 +1240,12 @@ def _is_plain_tensor(t: object) -> bool:
     )
 
 
+def _has_cpu_collective_work_history(t: Tensor) -> bool:
+    c10d = getattr(torch._C, "_distributed_c10d", None)
+    has_history = getattr(c10d, "_has_cpu_collective_work_history", None)
+    return has_history is not None and has_history(t)
+
+
 # Similar to `MetaConverter`, this is a class for converting
 # multiple tensors into fake tensors which share the same view/storage
 # structure. Like `MetaConverter`, it uses `WeakIdRef` to
@@ -1403,9 +1409,40 @@ class FakeTensorConverter:
                         )
                     source = symbolic_context.tensor_source
 
+        cpu_scalar = (
+            _is_plain_tensor(t)
+            and not is_fake(t)
+            and t.dim() == 0
+            and t.device.type == "cpu"
+            # All integer types are fair game, because signed overflow is UB
+            # (and even int64 can overflow, since integers in Python are
+            # arbitrary precision). But only float64 is OK for float, because
+            # switching between float32 and float64 changes semantics in an
+            # observable way without hitting UB.
+            and t.dtype
+            in [torch.int64, torch.int32, torch.int16, torch.int8, torch.float64]
+        )
+        collective_scalar = cpu_scalar and _has_cpu_collective_work_history(t)
+        if collective_scalar and (make_constant or self.meta_converter.copy_data):
+            raise UnsupportedFakeTensorException(
+                "cannot capture real backing for registered CPU collective scalar storage"
+            )
+
         # A memo hit preserves the existing fake, including its constant status.
         maybe_memo = self._get_memo(t)
         if maybe_memo is not None:
+            if collective_scalar:
+                item = maybe_get_item_memo(maybe_memo)
+                if maybe_get_fake_constant(maybe_memo) is not None or (
+                    item is not None
+                    and (
+                        not isinstance(item, (SymInt, SymFloat, SymBool))
+                        or item.node.hint is not None
+                    )
+                ):
+                    raise UnsupportedFakeTensorException(
+                        "cannot reuse a backed memo for registered CPU collective scalar storage"
+                    )
             if t.is_mkldnn and not maybe_memo.is_mkldnn:
                 maybe_set_fake_dispatch_keys(maybe_memo, torch._C._dispatch_keys(t))
             return maybe_memo
@@ -1496,17 +1533,8 @@ class FakeTensorConverter:
         value = None
         if (
             not self.export
-            and _is_plain_tensor(t)  # mostly, we want to know if item() works
-            and not is_fake(t)
-            and t.dim() == 0
-            and t.device.type == "cpu"
-            # All integer types are fair game, because signed overflow is UB
-            # (and even int64 can overflow, since integers in Python are
-            # arbitrary precision). But only float64 is OK for float, because
-            # switching between float32 and float64 changes semantics in an
-            # observable way without hitting UB.
-            and t.dtype
-            in [torch.int64, torch.int32, torch.int16, torch.int8, torch.float64]
+            and cpu_scalar
+            and not collective_scalar
             # Dynamo may pass shape_env=None for static fakification while
             # the mode still owns a ShapeEnv. In that case, do not install a
             # concrete Python scalar where Dynamo expects a SymNode-like memo.

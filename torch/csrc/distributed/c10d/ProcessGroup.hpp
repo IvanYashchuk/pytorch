@@ -51,6 +51,10 @@ C10_EXPORT void unregister_work(const c10::intrusive_ptr<c10d::Work>& work);
 
 C10_EXPORT size_t get_work_registry_size();
 
+// A positive result records prior registration of the exact live CPU storage.
+// Absence says nothing about readiness.
+C10_EXPORT bool has_cpu_collective_work_history(const at::Tensor& tensor);
+
 C10_EXPORT void set_allow_inflight_collective_as_graph_input(bool value);
 
 C10_EXPORT bool allow_inflight_collective_as_graph_input();

@@ -1203,6 +1203,11 @@ Example:
   });
 
   module.def(
+      "_has_cpu_collective_work_history",
+      &::c10d::has_cpu_collective_work_history,
+      py::arg("tensor"));
+
+  module.def(
       "_set_allow_inflight_collective_as_graph_input",
       [](bool value) {
         ::c10d::set_allow_inflight_collective_as_graph_input(value);

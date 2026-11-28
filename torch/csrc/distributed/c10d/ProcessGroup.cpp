@@ -6,6 +6,7 @@
 #include <fmt/ranges.h>
 
 #include <algorithm>
+#include <list>
 #include <typeinfo>
 #include <unordered_set>
 
@@ -360,6 +361,50 @@ c10::intrusive_ptr<ProcessGroup> ProcessGroup::mergeRemoteGroup(
 
 namespace {
 
+using StorageWeakPtr = c10::weak_intrusive_ptr<c10::StorageImpl>;
+
+// The work registry removes entries before waiting. Keep weak CPU storage
+// provenance separately so scalar inspection does not infer readiness from a
+// missing Work, including when registration and inspection use different threads.
+class CPUCollectiveStorageHistory {
+ public:
+  void mark(const StorageWeakPtr& storage) {
+    std::lock_guard lock(lock_);
+    auto [entry, inserted] = storages_.insert(storage);
+    if (inserted) {
+      try {
+        expiration_order_.push_back(*entry);
+      } catch (...) {
+        storages_.erase(entry);
+        throw;
+      }
+    }
+    const auto scan = std::min<size_t>(4, expiration_order_.size());
+    for (size_t i = 0; i < scan; ++i) {
+      auto oldest = expiration_order_.begin();
+      if (oldest->expired()) {
+        storages_.erase(*oldest);
+        expiration_order_.erase(oldest);
+      } else {
+        expiration_order_.splice(
+            expiration_order_.end(), expiration_order_, oldest);
+      }
+    }
+  }
+
+  bool contains(const StorageWeakPtr& storage) {
+    std::lock_guard lock(lock_);
+    return storages_.count(storage) != 0;
+  }
+
+ private:
+  std::mutex lock_;
+  std::unordered_set<StorageWeakPtr> storages_;
+  std::list<StorageWeakPtr> expiration_order_;
+};
+
+CPUCollectiveStorageHistory cpu_collective_storage_history;
+
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class WorkRegistry {
  public:
@@ -375,6 +420,10 @@ class WorkRegistry {
       return;
     }
     auto storage = tensor.storage().getWeakStorageImpl();
+    if (tensor.device().is_cpu()) {
+      // Tensor rank can change through a view of the same storage.
+      cpu_collective_storage_history.mark(storage);
+    }
     std::unique_lock lock(lock_);
 
     auto it = registry_.find(storage);
@@ -561,6 +610,12 @@ void unregister_work(const c10::intrusive_ptr<c10d::Work>& work) {
 
 size_t get_work_registry_size() {
   return RankLocal<WorkRegistry>::get().get_work_registry_size();
+}
+
+bool has_cpu_collective_work_history(const at::Tensor& tensor) {
+  return tensor.defined() && tensor.device().is_cpu() && tensor.has_storage() &&
+      cpu_collective_storage_history.contains(
+             tensor.storage().getWeakStorageImpl());
 }
 
 void set_allow_inflight_collective_as_graph_input(bool value) {
