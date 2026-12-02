@@ -18,6 +18,7 @@ from typing import Any, cast, TYPE_CHECKING
 if TYPE_CHECKING:
     import os
     from collections.abc import Callable, Generator, Iterator
+    from types import TracebackType
     from typing import Self
 
     from ._symbolic_trace import Tracer
@@ -493,6 +494,10 @@ class _WrappedCall:
         # joined message
         return "\n".join([tb_repr, custom_msg, before_err, marker, err_and_after_err])
 
+    @staticmethod
+    def _topmost_frame_summary(tb: TracebackType) -> traceback.FrameSummary:
+        return traceback.StackSummary.extract(traceback.walk_tb(tb))[-1]
+
     def __call__(self, obj: Any, *args: Any, **kwargs: Any) -> Any:
         try:
             if self.cls_call is not None:
@@ -502,9 +507,10 @@ class _WrappedCall:
         except Exception as e:
             if not e.__traceback__:
                 raise AssertionError("Exception has no traceback") from e
-            topmost_framesummary: traceback.FrameSummary = (
-                traceback.StackSummary.extract(traceback.walk_tb(e.__traceback__))[-1]
-            )
+            topmost_framesummary = torch._dynamo.disable(
+                _WrappedCall._topmost_frame_summary,
+                reason="do not trace traceback inspection when locating FX errors",
+            )(e.__traceback__)
             if "eval_with_key" in topmost_framesummary.filename:
                 print(
                     _WrappedCall._generate_error_message(topmost_framesummary),
