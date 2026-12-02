@@ -8399,6 +8399,71 @@ for dtype in (torch.int32, torch.int64):
 
         self.assertNotIn(view_node, folder.node_replacements)
 
+    def test_uniform_fp32_facts_keep_native_consumer(self):
+        if torch.device(self.device).type != "cuda" or torch.version.cuda is None:
+            self.skipTest("requires CUDA")
+
+        from torch._inductor.fx_passes import joint_graph
+
+        aten = torch.ops.aten
+        x = torch.arange(6, dtype=torch.float32, device=self.device).view(1, 2, 3)
+        device = x.device
+
+        def fn(x):
+            uniform = aten.full.default([6], 2.0, dtype=torch.float32, device=device)
+            view = aten.view.default(uniform, [2, 3])
+            constant = aten.abs.default(aten.neg.default(view))
+            out = aten.add.Tensor(aten.select.int(x, 0, 0), constant)
+            literal = aten.full.default([2, 3], 0.5, dtype=torch.float32, device=device)
+            return out, aten.sin.default(literal)
+
+        eager = tuple(t.view(torch.int32) for t in fn(x))
+        facts = []
+        native = []
+        add_fact = joint_graph._UniformFP32ConstantFolder.add_node_replacement
+        add_native = joint_graph.UniformValueConstantFolder.add_node_replacement
+
+        def track_fact(folder, node, tensor):
+            if tensor is folder.deferred_value:
+                facts.append(node.target)
+            return add_fact(folder, node, tensor)
+
+        def track_native(folder, node, tensor):
+            self.assertEqual(tensor.device, device)
+            native.append(node.target)
+            return add_native(folder, node, tensor)
+
+        with (
+            torch._inductor.config.patch(
+                use_joint_graph_passes=True,
+                joint_graph_constant_folding=True,
+                joint_graph_uniform_fp32_facts=True,
+                force_disable_caches=True,
+            ),
+            patch.object(
+                joint_graph._UniformFP32ConstantFolder,
+                "add_node_replacement",
+                track_fact,
+            ),
+            patch.object(
+                joint_graph.UniformValueConstantFolder,
+                "add_node_replacement",
+                track_native,
+            ),
+        ):
+            compiled = torch.compile(
+                fn, backend="inductor", fullgraph=True, dynamic=False
+            )
+            self.assertEqual(tuple(t.view(torch.int32) for t in compiled(x)), eager)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(tuple(t.view(torch.int32) for t in compiled(x)), eager)
+
+        self.assertEqual(
+            facts,
+            [aten.full.default, aten.view.default, aten.neg.default, aten.abs.default],
+        )
+        self.assertEqual(native, [aten.full.default, aten.sin.default])
+
     def test_uniform_value_mul_by_zero(self):
         # x * 0 is uniformly 0 only for non-floating-point dtypes. For float and
         # complex, nan * 0 == nan and (+/-inf) * 0 == nan, so the uniform-value

@@ -1249,6 +1249,8 @@ combo_kernel_max_distance: int = 64
 
 # constant folding on the joint graph
 joint_graph_constant_folding = True
+# Use scalar facts for closed FP32 CUDA components in uniform constant folding.
+joint_graph_uniform_fp32_facts = False
 
 # Enable indirect_indexing asserts for decompositions and lowerings
 debug_index_asserts = False

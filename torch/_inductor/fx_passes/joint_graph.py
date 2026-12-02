@@ -310,6 +310,9 @@ def remove_redundant_views(gm: torch.fx.GraphModule):
                 graph.erase_node(unused)
 
 
+_UniformStorageKey = StorageWeakRef | tuple[str, int | StorageWeakRef]
+
+
 class UniformValueConstantFolder(ConstantFolder):
     """
     Runs constant folding and replaces tensors that have a uniform value
@@ -319,7 +322,7 @@ class UniformValueConstantFolder(ConstantFolder):
     def __init__(self, gm, skip_constructors=False) -> None:
         super().__init__(gm, skip_constructors)
         self.node_storages_ptrs: dict[torch.fx.Node, int] = {}
-        self.constant_data_ptrs: dict[torch.fx.Node, StorageWeakRef] = {}
+        self.constant_data_ptrs: dict[torch.fx.Node, _UniformStorageKey] = {}
         self.mutated_storages = self._collect_mutated_storages()
         # we may constant fold a tensor which in the graph has a sym size
         # see: [constant folding refining of symints]
@@ -535,6 +538,33 @@ class UniformValueConstantFolder(ConstantFolder):
         return self.unknown_value
 
 
+class _UniformFP32ConstantFolder(UniformValueConstantFolder):
+    def _collect_mutated_storages(self):
+        from ._uniform_fp32 import discover
+
+        mutated = super()._collect_mutated_storages()
+        # The parent collects mutations before it runs the integer-zero peephole.
+        self.facts = discover(self.module.graph, mutated)
+        return mutated
+
+    def _deduce_value(self, node):
+        if node in self.facts:
+            return self.deferred_value
+        return super()._deduce_value(node)
+
+    def add_node_replacement(self, node, tensor):
+        if tensor is self.deferred_value:
+            fact = self.facts[node]
+            self.node_replacements[node] = fact.scalar()
+            self.node_replacements_shapes[node] = node.meta["val"].shape
+            self.constant_data_ptrs[node] = ("fact", fact.storage)
+            return
+        super().add_node_replacement(node, tensor)
+        if self.facts:
+            storage = typing.cast(StorageWeakRef, self.constant_data_ptrs[node])
+            self.constant_data_ptrs[node] = ("native", storage)
+
+
 def _has_self_referential_shape(
     shapes: list[int | torch.fx.Node], node: torch.fx.Node
 ) -> bool:
@@ -605,7 +635,12 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
 
         # Constant folding can leak memory, especially with repeated compilation, so we are only going to
         # remove constants which can be replaced with a constructor.
-        cf = UniformValueConstantFolder(gm)
+        folder = (
+            _UniformFP32ConstantFolder
+            if config.joint_graph_uniform_fp32_facts and torch.version.cuda is not None
+            else UniformValueConstantFolder
+        )
+        cf = folder(gm)
         cf.run()
 
         node_replacements = cf.node_replacements
@@ -627,7 +662,7 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
 
         # Got failures in `test_is_set_to_cuda` if we change aliasing on constants,
         # so just constant-ify if a Tensor is unaliased
-        constant_data_ptr_count: typing.Counter[StorageWeakRef] = Counter()
+        constant_data_ptr_count: typing.Counter[_UniformStorageKey] = Counter()
 
         for node in cf.node_replacements:
             constant_data_ptr_count[cf.constant_data_ptrs[node]] += 1
