@@ -990,6 +990,48 @@ static PyObject* check_obj_id(
   END_HANDLE_TH_ERRORS
 }
 
+#ifndef Py_GIL_DISABLED
+static bool check_exact_dict_bindings(
+    py::handle first_dict,
+    py::handle first_key,
+    py::handle first_expected,
+    py::handle second_dict,
+    py::handle second_key,
+    py::handle second_expected) {
+  auto has_exact_string_keys = [](PyObject* dict) {
+    if (!PyDict_CheckExact(dict)) {
+      return false;
+    }
+    Py_ssize_t position = 0;
+    PyObject* key = nullptr;
+    while (PyDict_Next(dict, &position, &key, nullptr)) {
+      if (!PyUnicode_CheckExact(key)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Check both dictionaries before a lookup can reach a non-string key.
+  if (!PyUnicode_CheckExact(first_key.ptr()) ||
+      !PyUnicode_CheckExact(second_key.ptr()) ||
+      !has_exact_string_keys(first_dict.ptr()) ||
+      !has_exact_string_keys(second_dict.ptr())) {
+    return false;
+  }
+
+  auto matches = [](py::handle dict, py::handle key, py::handle expected) {
+    PyObject* value = PyDict_GetItemWithError(dict.ptr(), key.ptr());
+    if (value == nullptr && PyErr_Occurred()) {
+      throw py::error_already_set();
+    }
+    return value == expected.ptr();
+  };
+  return matches(first_dict, first_key, first_expected) &&
+      matches(second_dict, second_key, second_expected);
+}
+#endif
+
 #if IS_PYTHON_3_12_PLUS
 
 struct DictVersionState {
@@ -9108,6 +9150,10 @@ PyObject* torch_c_dynamo_guards_init() {
           py::arg("example_value"),
           py::arg("guard_manager_enum"),
           py::return_value_policy::reference);
+
+#ifndef Py_GIL_DISABLED
+  py_m.def("_check_exact_dict_bindings", check_exact_dict_bindings);
+#endif
 
   py_m.def("install_object_aliasing_guard", install_object_aliasing_guard);
   py_m.def(
