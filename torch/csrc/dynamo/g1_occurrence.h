@@ -23,6 +23,7 @@ extern "C" {
 
 bool g1_occurrence_requested(PyThreadState* tstate, PyCodeObject* source);
 bool g1_occurrence_hooks_clear(PyCodeObject* code);
+void g1_occurrence_note_guard_error(void);
 
 // Returns zero when there is no exact installed entry. All pointers are
 // borrowed only for this call, while the caller holds the GIL.

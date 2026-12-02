@@ -575,6 +575,7 @@ static PyObject* dynamo_eval_custom_code_impl(
     g1_active = NULL;
     const int suspended = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR;
     if (g1_selection != NULL && !throw_flag &&
+        g1_guard_error_epoch != UINT64_MAX &&
         !((F_CODE(frame)->co_flags | code->co_flags) & suspended) &&
         g1_occurrence_requested(tstate, F_CODE(frame)) &&
         g1_occurrence_hooks_clear(code)) {
@@ -584,6 +585,7 @@ static PyObject* dynamo_eval_custom_code_impl(
       g1.shadow = shadow;
       g1.synthetic = func;
       g1.selection = g1_selection;
+      g1.guard_error_epoch = g1_guard_error_epoch;
       g1_active = &g1;
     }
   }

@@ -14,6 +14,7 @@ typedef struct {
   THP_EVAL_API_FRAME_OBJECT* shadow;
   PyFunctionObject* synthetic;
   const G1Selection* selection;
+  uint64_t guard_error_epoch;
   PyObject* site;
   PyObject* request;
   THP_EVAL_API_FRAME_OBJECT* execute;
@@ -25,6 +26,19 @@ static _Thread_local G1Activation* g1_active;
 static _Thread_local PyThreadState* g1_thread;
 static _Thread_local uint64_t g1_thread_id;
 static _Thread_local PyObject* g1_source;
+
+// A callback can run while older shadow activations are suspended.
+static _Thread_local uint64_t g1_guard_error_epoch;
+
+static bool g1_error_epoch_is_current(uint64_t observed) {
+  return g1_guard_error_epoch != UINT64_MAX && observed == g1_guard_error_epoch;
+}
+
+void g1_occurrence_note_guard_error(void) {
+  if (g1_guard_error_epoch != UINT64_MAX) {
+    ++g1_guard_error_epoch;
+  }
+}
 
 static void g1_retire(G1Activation* active) {
   Py_CLEAR(active->site);
@@ -118,6 +132,7 @@ static bool g1_exact_binding(PyObject* dictionary, PyObject* name, PyObject* exp
 
 static bool g1_scope_current(G1Activation* active, PyThreadState* tstate) {
   return active != NULL && active->tstate == tstate && tstate->tracing == 0 &&
+      g1_error_epoch_is_current(active->guard_error_epoch) &&
       g1_occurrence_requested(tstate, active->source) &&
       !get_skip_guard_eval_unsafe() && g1_occurrence_hooks_clear(active->guarded) &&
       get_current_isolate_recompiles_id() == active->selection->bucket;

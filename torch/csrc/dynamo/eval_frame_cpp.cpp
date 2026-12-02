@@ -61,7 +61,7 @@ struct DebugContextGuard {
 
 #ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
 bool g1_occurrence_hooks_clear(PyCodeObject* code) {
-  return guard_complete_hook == nullptr && guard_error_hook == nullptr &&
+  return guard_complete_hook == nullptr &&
       bytecode_debugger_callback_obj == nullptr &&
       !breakpoint_code_objects.contains(code) && !at::hasCallbacks();
 }
