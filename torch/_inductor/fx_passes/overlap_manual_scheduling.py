@@ -525,6 +525,9 @@ class ManualOverlapScheduler(OverlapScheduler):
     Scheduler that manual buckets and reorders collective nodes based on module_bucket_plans
     """
 
+    # The fixed module plan supplies zero estimates without a device lookup.
+    _custom_compute_first = True
+
     def __init__(
         self,
         gm: fx.GraphModule,
