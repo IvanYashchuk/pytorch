@@ -21,6 +21,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     set_default_dtype,
+    skipIfFreeThreaded,
     TEST_WITH_ASAN,
     TEST_WITH_TSAN,
 )
@@ -82,6 +83,50 @@ def less_match_verbose_code_parts(expected):
 
 
 class GuardManagerTests(torch._dynamo.test_case.TestCase):
+    @skipIfFreeThreaded("the dictionary binding check requires the GIL")
+    def test_exact_dict_bindings(self):
+        first_value, second_value = [], []
+        first = {"torch": first_value}
+        second = {"channels_last": second_value}
+
+        def matches(left, right, left_key="torch"):
+            return guards._check_exact_dict_bindings(
+                left, left_key, first_value, right, "channels_last", second_value
+            )
+
+        self.assertTrue(matches(first, second))
+        self.assertFalse(matches({"torch": []}, second))
+        self.assertFalse(matches(first, {}))
+
+        comparisons = []
+
+        class Collision:
+            def __hash__(self):
+                return hash("torch")
+
+            def __eq__(self, other):
+                comparisons.append(other)
+                return False
+
+        colliding_first = {Collision(): None, **first}
+        comparisons.clear()
+        self.assertIs(colliding_first["torch"], first_value)
+        self.assertTrue(comparisons)
+        comparisons.clear()
+        self.assertFalse(matches(colliding_first, second))
+        self.assertFalse(comparisons)
+
+        class StringSubclass(str):
+            pass
+
+        class DictSubclass(dict):
+            pass
+
+        mixed_second = {StringSubclass("channels_last"): second_value}
+        self.assertFalse(matches(first, mixed_second))
+        self.assertFalse(matches(first, second, StringSubclass("torch")))
+        self.assertFalse(matches(DictSubclass(first), second))
+
     def test_cpp_shape_guard_missing_windows_compiler_falls_back(self):
         from torch._inductor.codecache import CppCodeCache
         from torch._inductor.cpp_builder import check_compiler_exist_windows
