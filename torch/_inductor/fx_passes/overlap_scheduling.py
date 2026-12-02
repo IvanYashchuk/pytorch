@@ -403,6 +403,8 @@ class OverlapScheduler:
         - memory limit for deferred scheduling of reduce_scatter nodes.
     """
 
+    _custom_compute_first = False
+
     def __init__(
         self,
         gm: torch.fx.GraphModule,
@@ -485,6 +487,7 @@ class OverlapScheduler:
             custom_runtime_estimation,
             enable_fusion_regions=enable_fusion_regions,
             log_estimations=True,
+            _custom_compute_first=self._custom_compute_first,
         )
         # Build structures
         stable_topological_sort(self.graph)
@@ -1754,6 +1757,8 @@ def gather_node_runtime_estimations(
     collective_estimator: Literal["analytical", "benchmark"] = "analytical",
     enable_fusion_regions: bool = False,
     log_estimations: bool = False,
+    *,
+    _custom_compute_first: bool = False,
 ) -> dict[fx.Node, float]:
     """Gather initial runtime estimations for all nodes without scheduling.
 
@@ -1810,11 +1815,16 @@ def gather_node_runtime_estimations(
 
     for node in nodes:
         if is_compute_node(node):
-            est = estimate_roofline_runtime_ms(node)
-            if custom_runtime_estimation is not None:
-                custom_est = custom_runtime_estimation(node, None)
-                if custom_est is not None:
-                    est = custom_est
+            if _custom_compute_first:
+                est = get_custom_estimation(node, custom_runtime_estimation)
+                if est is None:
+                    est = estimate_roofline_runtime_ms(node)
+            else:
+                est = estimate_roofline_runtime_ms(node)
+                if custom_runtime_estimation is not None:
+                    custom_est = custom_runtime_estimation(node, None)
+                    if custom_est is not None:
+                        est = custom_est
             estimations[node] = est
             compute_nodes.append(node)
             compute_analytical.append(est)

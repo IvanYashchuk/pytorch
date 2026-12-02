@@ -2119,6 +2119,25 @@ instantiate_device_type_tests(
 class TestManualOverlapSchedulingUnit(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_manual_compute_estimate_skips_roofline(self):
+        from torch._inductor.fx_passes import overlap_scheduling
+        from torch._inductor.fx_passes.overlap_manual_scheduling import (
+            ManualOverlapScheduler,
+        )
+
+        with FakeTensorMode():
+            x = torch.ones(2, 2)
+            traced = make_fx(torch.mm)(x, x)
+        (matmul,) = traced.graph.find_nodes(op="call_function", target=aten.mm.default)
+
+        with patch.object(
+            overlap_scheduling, "estimate_roofline_runtime_ms", return_value=1.0
+        ) as roofline:
+            scheduler = ManualOverlapScheduler(traced, [], insert_overlap_deps=False)
+
+        roofline.assert_not_called()
+        self.assertEqual(scheduler.node_estimations[matmul], 0.0)
+
     @staticmethod
     def _wait_for(graph: fx.Graph, start: fx.Node) -> fx.Node:
         return next(
