@@ -62,7 +62,11 @@ PyObject* dynamo_eval_custom_code(
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
     const char* trace_annotation,
-    int throw_flag);
+    int throw_flag
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    , const G1Selection* g1_selection
+#endif
+);
 
 #ifdef __cplusplus
 

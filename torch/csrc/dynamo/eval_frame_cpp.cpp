@@ -14,6 +14,10 @@
 #include <optional>
 #include <unordered_set>
 
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+#include <ATen/record_function.h>
+#endif
+
 extern "C" {
 extern PyObject* guard_complete_hook;
 }
@@ -54,6 +58,14 @@ struct DebugContextGuard {
 };
 
 } // namespace
+
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+bool g1_occurrence_hooks_clear(PyCodeObject* code) {
+  return guard_complete_hook == nullptr && guard_error_hook == nullptr &&
+      bytecode_debugger_callback_obj == nullptr &&
+      !breakpoint_code_objects.contains(code) && !at::hasCallbacks();
+}
+#endif
 
 void set_bytecode_debugger_callback(py::object callback) {
   if (callback.is_none()) {
@@ -406,6 +418,10 @@ PyObject* dynamo__custom_eval_frame(
   PyCodeObject* cached_code = nullptr; // borrowed
   const char* trace_annotation = "";
   PyObject* eval_result = nullptr; // strong reference
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+  std::optional<G1Lookup> g1_lookup;
+  const G1Selection* g1_selection = nullptr;
+#endif
 
   // exit functions
   auto eval_default = [&]() {
@@ -473,7 +489,13 @@ PyObject* dynamo__custom_eval_frame(
       debugger_cb(py::handle((PyObject*)cached_code));
     }
     eval_result = dynamo_eval_custom_code(
-        tstate, frame, cached_code, trace_annotation, throw_flag);
+        tstate, frame, cached_code, trace_annotation, throw_flag
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+        , g1_selection != nullptr && debugger_cb.is_none() && !debug_guard.has_value() &&
+                g1_occurrence_hooks_clear(cached_code)
+            ? g1_selection : nullptr
+#endif
+    );
     if (!callback.is(recursive_callback)) {
       eval_frame_callback_set(callback.ptr());
     }
@@ -544,6 +566,12 @@ PyObject* dynamo__custom_eval_frame(
     locals = std::make_unique<FrameLocalsMapping>(frame);
     _PytorchRecordFunctionState* rf =
         _pytorch_record_function_enter(cache_lookup_profiler_str);
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    if (g1_occurrence_requested(tstate, F_CODE(frame)) &&
+        g1_occurrence_hooks_clear(F_CODE(frame))) {
+      g1_lookup.emplace();
+    }
+#endif
     lookup(
         extra,
         locals.get(),
@@ -551,7 +579,11 @@ PyObject* dynamo__custom_eval_frame(
         isolate_recompiles_id,
         &maybe_cached_code,
         &trace_annotation,
-        get_skip_guard_eval_unsafe());
+        get_skip_guard_eval_unsafe()
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+        , g1_lookup.has_value() ? &*g1_lookup : nullptr
+#endif
+    );
     _pytorch_record_function_exit(rf);
   }
 
@@ -577,6 +609,11 @@ PyObject* dynamo__custom_eval_frame(
       extra->cache_entry_map.count(isolate_recompiles_id) > 0 ||
       extra->cache_entry_map.count(-1) > 0;
   if (guard_complete_hook != nullptr && has_relevant_entries) {
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    if (g1_lookup.has_value()) {
+      g1_lookup->selected.serial = 0;
+    }
+#endif
     py::handle guard_complete_hook_handle(guard_complete_hook);
     // False means force compilation (someone cache missed)
     py::object res = guard_complete_hook_handle(!Py_IsNone(maybe_cached_code));
@@ -587,6 +624,12 @@ PyObject* dynamo__custom_eval_frame(
 
   if (!Py_IsNone(maybe_cached_code)) {
     cached_code = (PyCodeObject*)maybe_cached_code;
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    if (g1_lookup.has_value() && g1_lookup->selected.serial != 0 &&
+        g1_lookup->code.ptr() == maybe_cached_code) {
+      g1_selection = &g1_lookup->selected;
+    }
+#endif
     // used cached version
     DEBUG_TRACE("cache hit %s", get_frame_name(frame));
     eval_custom();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Python.h>
+#include <torch/csrc/dynamo/g1_occurrence.h>
 
 #ifdef __cplusplus
 
@@ -62,6 +63,9 @@ typedef struct VISIBILITY_HIDDEN CacheEntry {
   int64_t _isolate_recompiles_id{-1};
   // Reference to string representation of the CompileContext
   std::string trace_annotation;
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+  uint64_t g1_generation{0};
+#endif
 
   CacheEntry(const py::handle& guarded_code, PyObject* backend);
   CacheEntry(const CacheEntry&) = default;

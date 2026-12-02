@@ -366,11 +366,19 @@ static void dup_obj(PyObject** dst, PyObject* src) {
 }
 #endif
 
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+#include <torch/csrc/dynamo/g1_occurrence.inc>
+#endif
+
 static PyObject* dynamo_eval_custom_code_impl(
     PyThreadState* tstate,
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
-    int throw_flag) {
+    int throw_flag
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    , const G1Selection* g1_selection
+#endif
+) {
   DEBUG_NULL_CHECK(tstate);
   DEBUG_NULL_CHECK(frame);
   DEBUG_NULL_CHECK(code);
@@ -558,7 +566,36 @@ static PyObject* dynamo_eval_custom_code_impl(
   // calling eval_frame_default (i.e. here) and comment out the
   // clear_old_frame_if_python_312_plus call on the original frame.
 
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+  G1Activation* previous_g1 = g1_active;
+  G1Activation g1;
+  const bool g1_scope = g1_selection != NULL || previous_g1 != NULL;
+  if (g1_scope) {
+    g1 = (G1Activation){0};
+    g1_active = NULL;
+    const int suspended = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR;
+    if (g1_selection != NULL && !throw_flag &&
+        !((F_CODE(frame)->co_flags | code->co_flags) & suspended) &&
+        g1_occurrence_requested(tstate, F_CODE(frame)) &&
+        g1_occurrence_hooks_clear(code)) {
+      g1.tstate = tstate;
+      g1.source = F_CODE(frame);
+      g1.guarded = code;
+      g1.shadow = shadow;
+      g1.synthetic = func;
+      g1.selection = g1_selection;
+      g1_active = &g1;
+    }
+  }
+#endif
   PyObject* result = dynamo_eval_frame_default(tstate, shadow, throw_flag);
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+  if (g1_scope) {
+    g1_active = NULL;
+    g1_retire(&g1);
+    g1_active = previous_g1;
+  }
+#endif
 
 #if IS_PYTHON_3_12_PLUS
 
@@ -588,11 +625,19 @@ PyObject* dynamo_eval_custom_code(
     THP_EVAL_API_FRAME_OBJECT* frame,
     PyCodeObject* code,
     const char* trace_annotation,
-    int throw_flag) {
+    int throw_flag
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    , const G1Selection* g1_selection
+#endif
+) {
   _PytorchRecordFunctionState* rf =
       _pytorch_record_function_enter(trace_annotation);
-  PyObject* result =
-      dynamo_eval_custom_code_impl(tstate, frame, code, throw_flag);
+  PyObject* result = dynamo_eval_custom_code_impl(
+      tstate, frame, code, throw_flag
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+      , g1_selection
+#endif
+  );
   _pytorch_record_function_exit(rf);
   return result;
 }
@@ -884,6 +929,13 @@ static PyObject* set_fullgraph_error_on_nested_compile_py(
 }
 
 static PyMethodDef _methods[] = {
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    {"_set_g1_source", set_g1_source_py, METH_O, NULL},
+    {"_g1_generation", g1_generation_py, METH_VARARGS, NULL},
+    {"_g1_enter", g1_enter_py, METH_VARARGS, NULL},
+    {"_g1_consume", g1_consume_py, METH_VARARGS, NULL},
+    {"_g1_discard", g1_discard_py, METH_VARARGS, NULL},
+#endif
     {"set_eval_frame", set_eval_frame_py, METH_O, NULL},
     {"set_skip_guard_eval_unsafe", set_skip_guard_eval_unsafe, METH_O, NULL},
     {"get_eval_frame_callback", get_eval_frame_callback_py, METH_NOARGS, NULL},

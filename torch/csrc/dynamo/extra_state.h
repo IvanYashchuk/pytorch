@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Python.h>
+#include <torch/csrc/dynamo/g1_occurrence.h>
 
 #include <torch/csrc/dynamo/framelocals_mapping.h>
 
@@ -9,6 +10,7 @@
 #include <torch/csrc/dynamo/utils.h>
 #include <torch/csrc/utils/pybind.h>
 #include <list>
+#include <string>
 #include <unordered_map>
 
 namespace py = pybind11;
@@ -40,6 +42,19 @@ extern PyObject* guard_error_hook;
 
 typedef PyObject FrameState;
 typedef struct CacheEntry CacheEntry;
+
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+typedef struct G1Lookup G1Lookup;
+#ifdef __cplusplus
+struct G1Lookup {
+  G1Selection selected{};
+  py::object code;
+  py::object guard_manager;
+  py::object compile_id;
+  std::string trace_annotation;
+};
+#endif
+#endif
 
 // ExtraState encapsulates CacheEntry and FrameState. ExtraState is the highest
 // level of abstraction of what is stored on the extra code object. Previously,
@@ -199,7 +214,11 @@ void lookup(
     int64_t isolate_recompiles_id,
     PyObject** maybe_cached_code,
     const char** trace_annotation,
-    bool is_skip_guard_eval_unsafe);
+    bool is_skip_guard_eval_unsafe
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    , G1Lookup* g1_lookup
+#endif
+);
 
 // Try to resolve a cache lookup without materializing frame locals or running
 // guard managers. Returns true when the lookup is complete (hit or miss), and

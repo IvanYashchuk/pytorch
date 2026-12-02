@@ -14,6 +14,16 @@ CacheEntry::CacheEntry(const py::handle& guarded_code, PyObject* backend)
       diff_guard_root_mgr{torch::dynamo::convert_to_root_guard_manager(
           guard_manager.attr("diff_guard_root"))},
       backend{py::cast<py::object>(get_backend(backend))} {
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+  // The supported build holds the GIL here. Zero permanently disables new
+  // generations on wrap rather than reusing an older identity.
+  static uint64_t next_generation = 1;
+  if (PyThreadState_GetInterpreter(PyThreadState_Get()) ==
+          PyInterpreterState_Main() &&
+      next_generation != 0) {
+    g1_generation = next_generation++;
+  }
+#endif
   if (py::object trace_annotation_obj{guarded_code.attr("trace_annotation")}) {
     trace_annotation = std::move(trace_annotation_obj).cast<std::string>();
   } else {

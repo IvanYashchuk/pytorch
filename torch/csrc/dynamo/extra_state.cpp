@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <new>
 #include <vector>
 
 #include <c10/util/Exception.h>
@@ -284,7 +285,11 @@ void lookup(
     int64_t isolate_recompiles_id,
     PyObject** maybe_cached_code,
     const char** trace_annotation,
-    bool is_skip_guard_eval_unsafe) {
+    bool is_skip_guard_eval_unsafe
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    , G1Lookup* g1_lookup
+#endif
+) {
   CacheEntry* found = nullptr;
   bool guard_error = false;
 
@@ -328,10 +333,72 @@ void lookup(
     }
     *maybe_cached_code = found->code.ptr();
     *trace_annotation = found->trace_annotation.c_str();
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+    // Copy at the existing success point, before either evaluator hook.
+    // Guardless shortcuts and precompile entries never reach this capture.
+    if (g1_lookup != nullptr && !is_skip_guard_eval_unsafe &&
+        isolate_recompiles_id >= 0 &&
+        found->_isolate_recompiles_id == isolate_recompiles_id &&
+        found->root_mgr != nullptr && found->g1_generation != 0 &&
+        !torch::dynamo::root_guard_manager_has_no_guards(found->root_mgr)) {
+      try {
+        g1_lookup->trace_annotation = found->trace_annotation;
+      } catch (const std::bad_alloc&) {
+        return;
+      }
+      g1_lookup->code = found->code;
+      g1_lookup->guard_manager = found->guard_manager;
+      g1_lookup->compile_id = found->compile_id;
+      g1_lookup->selected = G1Selection{
+          found->g1_generation,
+          isolate_recompiles_id,
+          g1_lookup->guard_manager.ptr(),
+          g1_lookup->compile_id.ptr(),
+          found->root_mgr};
+      *maybe_cached_code = g1_lookup->code.ptr();
+      *trace_annotation = g1_lookup->trace_annotation.c_str();
+    }
+#endif
     return;
   }
   *maybe_cached_code = py::none().ptr();
 }
+
+#ifdef THP_DYNAMO_G1_OCCURRENCE_ENABLED
+uint64_t g1_installed_generation(
+    PyCodeObject* source,
+    PyCodeObject* guarded,
+    int64_t bucket,
+    PyObject* manager,
+    PyObject* compile_id,
+    const G1Selection* selected) {
+  ExtraState* extra = get_extra_state(source);
+  if (extra == nullptr || bucket < 0) {
+    return 0;
+  }
+  auto found = extra->cache_entry_map.find(bucket);
+  if (found == extra->cache_entry_map.end()) {
+    return 0;
+  }
+  uint64_t match = 0;
+  for (const auto& entry : found->second) {
+    if (entry.g1_generation == 0 || entry.root_mgr == nullptr ||
+        entry.code.ptr() != reinterpret_cast<PyObject*>(guarded) ||
+        entry.guard_manager.ptr() != manager ||
+        entry.compile_id.ptr() != compile_id ||
+        (selected != nullptr &&
+         (entry.g1_generation != selected->serial ||
+          entry.root_mgr != selected->root_manager))) {
+      continue;
+    }
+    if (match != 0) {
+      return 0;
+    }
+    match = entry.g1_generation;
+  }
+  return match;
+}
+#endif
 
 bool try_lookup_without_guard_eval(
     ExtraState* extra_state,
