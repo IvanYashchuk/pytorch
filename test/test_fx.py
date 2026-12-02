@@ -4482,6 +4482,47 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
             r"traced Module's generated forward function:",
         )
 
+    @skipIfNoDynamoSupport
+    def test_compiled_graph_module_preserves_operator_exception(self):
+        from torch._dynamo.backends.debugging import aot_eager
+
+        calls = []
+        lowerings = 0
+
+        def fail(x):
+            calls.append(lowerings)
+            raise NameError("original FX operator error", name="missing")
+
+        def backend(gm, inputs):
+            nonlocal lowerings
+            compiled = aot_eager(gm, inputs)
+            lowerings += 1
+            return compiled
+
+        with torch.library._scoped_library("test_fx_operator_error", "FRAGMENT") as lib:
+            lib.define("fail(Tensor x) -> Tensor", tags=(torch.Tag.pt2_compliant_tag,))
+            lib.impl("fail", fail, "CPU")
+            torch.library.register_fake(
+                "test_fx_operator_error::fail", torch.empty_like, lib=lib
+            )
+            graph = Graph()
+            x = graph.placeholder("x")
+            graph.output(
+                graph.call_function(torch.ops.test_fx_operator_error.fail.default, (x,))
+            )
+            gm = GraphModule(torch.nn.Module(), graph)
+            value = torch.ones(1)
+
+            with self.assertRaisesRegex(NameError, "original FX operator error"):
+                gm(value)
+            self.assertEqual(calls, [0])
+
+            compiled = torch.compile(gm, backend=backend, fullgraph=True)
+            with self.assertRaisesRegex(NameError, "original FX operator error"):
+                compiled(value)
+            self.assertEqual(calls, [0, 1])
+            self.assertEqual(lowerings, 1)
+
     def test_graph_module_replicate_for_dp(self):
         class Foo(torch.nn.Module):
             def forward(self, x):
