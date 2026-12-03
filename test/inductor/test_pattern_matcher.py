@@ -2264,6 +2264,44 @@ class TestPatternMatcher(TestCase):
         )
         FileCheck().check("extern_kernels.addmm(").run(code[0])
 
+    @unittest.skipUnless(
+        GPU_TYPE == "cuda" and torch.version.hip is None and SM80OrLater,
+        "requires NVIDIA CUDA SM80+",
+    )
+    @inductor_config.patch(
+        {
+            "cpp_wrapper": False,
+            "emulate_precision_casts": True,
+            "force_disable_caches": True,
+            "max_autotune": False,
+            "max_autotune_gemm": False,
+            "triton.native_matmul": False,
+        }
+    )
+    def test_emulate_precision_casts_preserves_mm_before_add(self):
+        a, b, c = (
+            torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+            for shape in ((32, 16), (16, 32), (32, 32))
+        )
+        # The exact product is 65/64 + 2**-14 and rounds to 65/64 in BF16.
+        a[0, 0] = b[0, 0] = 129 / 128
+        c[0, 0] = 65 / 64
+
+        def residual_first(a, b, c):
+            return c.neg() + torch.mm(a, b)
+
+        def mm_first(a, b, c):
+            return torch.mm(a, b) + c.neg()
+
+        for fn in (residual_first, mm_first):
+            with self.subTest(order=fn.__name__):
+                actual, (code,) = run_and_get_code(
+                    torch.compile(fn, fullgraph=True, dynamic=False), a, b, c
+                )
+                self.assertEqual(actual, fn(a, b, c), atol=0, rtol=0)
+                self.assertIn("extern_kernels.mm(", code)
+                self.assertNotIn("extern_kernels.addmm(", code)
+
     def test_unfuse_same_shape_leaf_bias_addmm(self):
         class Mod(torch.nn.Module):
             def __init__(self):

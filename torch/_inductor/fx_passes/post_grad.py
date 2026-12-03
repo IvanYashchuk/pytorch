@@ -2814,6 +2814,11 @@ def is_valid_addmm_fusion(match):
     if inp_dtype != mat1.meta["val"].dtype or inp_dtype != mat2.meta["val"].dtype:
         return False
 
+    # Eager mm rounds to the output dtype before add. An addmm epilogue
+    # can consume the unrounded accumulator instead.
+    if config.emulate_precision_casts and inp_dtype in (torch.bfloat16, torch.float16):
+        return False
+
     return not should_prefer_unfused_addmm(match)
 
 
