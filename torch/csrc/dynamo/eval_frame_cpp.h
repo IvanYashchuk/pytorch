@@ -29,6 +29,9 @@ int32_t dynamo_get_c_recursion_limit();
 
 } // extern "C"
 
+bool set_cache_hit_receipt_enabled(bool enabled);
+py::object get_active_cache_hit();
+
 // Bytecode debugger callback functions
 void set_bytecode_debugger_callback(py::object callback);
 py::object get_bytecode_debugger_callback();

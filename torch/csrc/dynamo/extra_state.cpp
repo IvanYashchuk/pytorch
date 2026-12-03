@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <new>
 #include <vector>
 
 #include <c10/util/Exception.h>
@@ -277,6 +278,32 @@ static bool try_lookup_without_guard_eval_in_list(
   return true;
 }
 
+static void set_lookup_result(
+    const CacheEntry& found,
+    PyObject** maybe_cached_code,
+    const char** trace_annotation,
+    SelectedCacheEntry* selected) {
+  *maybe_cached_code = found.code.ptr();
+  *trace_annotation = found.trace_annotation.c_str();
+  if (selected == nullptr) {
+    return;
+  }
+
+  // Keep the selected values alive across the profiler and guard-complete hooks.
+  try {
+    selected->trace_annotation = found.trace_annotation;
+  } catch (const std::bad_alloc&) {
+    return;
+  }
+  selected->code = found.code;
+  selected->guard_manager = found.guard_manager;
+  selected->compile_id = found.compile_id;
+  selected->backend = found.backend;
+  selected->bucket = found._isolate_recompiles_id;
+  *maybe_cached_code = selected->code.ptr();
+  *trace_annotation = selected->trace_annotation.c_str();
+}
+
 void lookup(
     ExtraState* extra_state,
     FrameLocalsMapping* f_locals,
@@ -284,7 +311,8 @@ void lookup(
     int64_t isolate_recompiles_id,
     PyObject** maybe_cached_code,
     const char** trace_annotation,
-    bool is_skip_guard_eval_unsafe) {
+    bool is_skip_guard_eval_unsafe,
+    SelectedCacheEntry* selected) {
   CacheEntry* found = nullptr;
   bool guard_error = false;
 
@@ -326,8 +354,11 @@ void lookup(
     if (use_lru) {
       extra_state->move_to_front(found, *found_list);
     }
-    *maybe_cached_code = found->code.ptr();
-    *trace_annotation = found->trace_annotation.c_str();
+    set_lookup_result(
+        *found,
+        maybe_cached_code,
+        trace_annotation,
+        is_skip_guard_eval_unsafe ? nullptr : selected);
     return;
   }
   *maybe_cached_code = py::none().ptr();
@@ -339,7 +370,8 @@ bool try_lookup_without_guard_eval(
     int64_t isolate_recompiles_id,
     PyObject** maybe_cached_code,
     const char** trace_annotation,
-    bool is_skip_guard_eval_unsafe) {
+    bool is_skip_guard_eval_unsafe,
+    SelectedCacheEntry* selected) {
   if (!extra_state->precompile_entries.empty()) {
     // Only the first precompile entry can be safely fast-pathed: a later
     // guardless entry must not preempt an earlier guarded entry whose guards
@@ -374,8 +406,11 @@ bool try_lookup_without_guard_eval(
     if (use_lru) {
       extra_state->move_to_front(found, *found_list);
     }
-    *maybe_cached_code = found->code.ptr();
-    *trace_annotation = found->trace_annotation.c_str();
+    set_lookup_result(
+        *found,
+        maybe_cached_code,
+        trace_annotation,
+        is_skip_guard_eval_unsafe ? nullptr : selected);
     return true;
   }
 

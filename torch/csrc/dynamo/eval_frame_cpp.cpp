@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <optional>
 #include <unordered_set>
+#include <utility>
 
 extern "C" {
 extern PyObject* guard_complete_hook;
@@ -24,6 +25,30 @@ extern PyObject* guard_complete_hook;
 namespace {
 PyObject* bytecode_debugger_callback_obj = nullptr;
 std::unordered_set<PyCodeObject*> breakpoint_code_objects;
+
+struct ActiveCacheHit {
+  PyThreadState* tstate;
+  py::object source;
+  int64_t requested_bucket;
+  const SelectedCacheEntry& selected;
+};
+
+thread_local bool cache_hit_receipt_enabled = false;
+thread_local const ActiveCacheHit* active_cache_hit = nullptr;
+
+struct CacheHitScope {
+  explicit CacheHitScope(const ActiveCacheHit* hit)
+      : previous(std::exchange(active_cache_hit, hit)) {}
+
+  ~CacheHitScope() {
+    active_cache_hit = previous;
+  }
+
+  CacheHitScope(const CacheHitScope&) = delete;
+  CacheHitScope& operator=(const CacheHitScope&) = delete;
+
+  const ActiveCacheHit* previous;
+};
 
 // RAII guard that calls __exit__ on a Python context manager when destroyed.
 struct DebugContextGuard {
@@ -54,6 +79,26 @@ struct DebugContextGuard {
 };
 
 } // namespace
+
+bool set_cache_hit_receipt_enabled(bool enabled) {
+  return std::exchange(cache_hit_receipt_enabled, enabled);
+}
+
+py::object get_active_cache_hit() {
+  const auto* hit = active_cache_hit;
+  if (!cache_hit_receipt_enabled || hit == nullptr ||
+      hit->tstate != PyThreadState_Get()) {
+    return py::none();
+  }
+  return py::make_tuple(
+      hit->source,
+      hit->selected.code,
+      hit->selected.compile_id,
+      hit->selected.guard_manager,
+      hit->selected.backend,
+      hit->requested_bucket,
+      hit->selected.bucket);
+}
 
 void set_bytecode_debugger_callback(py::object callback) {
   if (callback.is_none()) {
@@ -428,7 +473,7 @@ PyObject* dynamo__custom_eval_frame(
   // clearing/popping the frame, meaning that unless we default evaluate the
   // original frame, we are responsible for clearing it - via
   // clear_old_frame_if_python_312_plus.
-  auto eval_custom = [&]() {
+  auto eval_custom = [&](const ActiveCacheHit* hit = nullptr) {
     if (get_fullgraph_compiled_frame_count() >= 0) {
       bump_fullgraph_compiled_frame_count();
       // Under fullgraph, disable or error Dynamo for sub-frames of compiled
@@ -472,8 +517,14 @@ PyObject* dynamo__custom_eval_frame(
     if (!debugger_cb.is_none()) {
       debugger_cb(py::handle((PyObject*)cached_code));
     }
-    eval_result = dynamo_eval_custom_code(
-        tstate, frame, cached_code, trace_annotation, throw_flag);
+    {
+      std::optional<CacheHitScope> cache_hit_scope;
+      if (hit != nullptr) {
+        cache_hit_scope.emplace(hit);
+      }
+      eval_result = dynamo_eval_custom_code(
+          tstate, frame, cached_code, trace_annotation, throw_flag);
+    }
     if (!callback.is(recursive_callback)) {
       eval_frame_callback_set(callback.ptr());
     }
@@ -522,6 +573,11 @@ PyObject* dynamo__custom_eval_frame(
     return eval_result;
   }
 
+  // A nested lookup must not report the enclosing hit in guards or on a miss.
+  std::optional<CacheHitScope> nested_lookup_scope;
+  if (active_cache_hit != nullptr) {
+    nested_lookup_scope.emplace(nullptr);
+  }
   PyObject* backend = get_backend(callback.ptr()); // borrowed
 
   // We don't run the current custom_eval_frame behavior for guards.
@@ -533,6 +589,11 @@ PyObject* dynamo__custom_eval_frame(
   DEBUG_CHECK(PyDict_CheckExact(frame->f_builtins));
 
   PyObject* maybe_cached_code = nullptr;
+  std::optional<SelectedCacheEntry> selected;
+  if (cache_hit_receipt_enabled) {
+    selected.emplace();
+  }
+  auto* selection = selected ? &*selected : nullptr;
   std::unique_ptr<FrameLocalsMapping> locals;
   if (!try_lookup_without_guard_eval(
           extra,
@@ -540,7 +601,8 @@ PyObject* dynamo__custom_eval_frame(
           isolate_recompiles_id,
           &maybe_cached_code,
           &trace_annotation,
-          get_skip_guard_eval_unsafe())) {
+          get_skip_guard_eval_unsafe(),
+          selection)) {
     locals = std::make_unique<FrameLocalsMapping>(frame);
     _PytorchRecordFunctionState* rf =
         _pytorch_record_function_enter(cache_lookup_profiler_str);
@@ -551,7 +613,8 @@ PyObject* dynamo__custom_eval_frame(
         isolate_recompiles_id,
         &maybe_cached_code,
         &trace_annotation,
-        get_skip_guard_eval_unsafe());
+        get_skip_guard_eval_unsafe(),
+        selection);
     _pytorch_record_function_exit(rf);
   }
 
@@ -589,7 +652,17 @@ PyObject* dynamo__custom_eval_frame(
     cached_code = (PyCodeObject*)maybe_cached_code;
     // used cached version
     DEBUG_TRACE("cache hit %s", get_frame_name(frame));
-    eval_custom();
+    if (selected && selected->code) {
+      const ActiveCacheHit hit{
+          tstate,
+          py::reinterpret_borrow<py::object>(
+              reinterpret_cast<PyObject*>(F_CODE(frame))),
+          isolate_recompiles_id,
+          *selected};
+      eval_custom(&hit);
+    } else {
+      eval_custom();
+    }
     return eval_result;
   }
 

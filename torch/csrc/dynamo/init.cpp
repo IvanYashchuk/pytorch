@@ -523,6 +523,17 @@ void initDynamoBindings(PyObject* torch) {
 
   m.def("_debug_get_cache_entry_list", &_debug_get_cache_entry_list);
   m.def("_get_cache_entries_for_region", &_get_cache_entries_for_region);
+  m.def(
+      "_set_cache_hit_receipt_enabled",
+      &set_cache_hit_receipt_enabled,
+      "Enable cache execution snapshots on this native thread and return "
+      "the old setting.");
+  m.def(
+      "_get_active_cache_hit",
+      &get_active_cache_hit,
+      "Snapshot of the innermost active selected Dynamo cache execution, "
+      "or None. This does not establish the immediate caller or continued "
+      "cache residency.");
   m.def("_get_total_cache_entry_count", &_get_total_cache_entry_count);
   m.def("_reset_precompile_entries", &_reset_precompile_entries);
   m.def("_load_precompile_entry", &_load_precompile_entry);

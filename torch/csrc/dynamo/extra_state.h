@@ -9,6 +9,7 @@
 #include <torch/csrc/dynamo/utils.h>
 #include <torch/csrc/utils/pybind.h>
 #include <list>
+#include <string>
 #include <unordered_map>
 
 namespace py = pybind11;
@@ -48,6 +49,15 @@ typedef struct CacheEntry CacheEntry;
 
 #ifdef __cplusplus
 
+typedef struct VISIBILITY_HIDDEN SelectedCacheEntry {
+  py::object code;
+  py::object guard_manager;
+  py::object compile_id;
+  py::object backend;
+  int64_t bucket{-1};
+  std::string trace_annotation;
+} SelectedCacheEntry;
+
 typedef struct VISIBILITY_HIDDEN PrecompileEntry {
   py::object guard_manager;
   py::object code;
@@ -86,6 +96,7 @@ typedef struct VISIBILITY_HIDDEN ExtraState {
 
 #else
 
+typedef struct SelectedCacheEntry SelectedCacheEntry;
 typedef struct ExtraState ExtraState;
 typedef struct PrecompileEntry PrecompileEntry;
 
@@ -199,7 +210,8 @@ void lookup(
     int64_t isolate_recompiles_id,
     PyObject** maybe_cached_code,
     const char** trace_annotation,
-    bool is_skip_guard_eval_unsafe);
+    bool is_skip_guard_eval_unsafe,
+    SelectedCacheEntry* selected);
 
 // Try to resolve a cache lookup without materializing frame locals or running
 // guard managers. Returns true when the lookup is complete (hit or miss), and
@@ -210,7 +222,8 @@ bool try_lookup_without_guard_eval(
     int64_t isolate_recompiles_id,
     PyObject** maybe_cached_code,
     const char** trace_annotation,
-    bool is_skip_guard_eval_unsafe);
+    bool is_skip_guard_eval_unsafe,
+    SelectedCacheEntry* selected);
 
 // Create a new cache entry at extra_state holding on to guarded_code.
 // Ownership contract
